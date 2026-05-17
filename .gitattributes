@@ -1,13 +1,2 @@
 # Auto detect text files and perform LF normalization
 * text=auto
-# Python cache
-__pycache__/
-*.pyc
-
-# Virtual env
-venv/
-.env/
-
-# IDE
-.vscode/
-.idea/
