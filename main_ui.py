@@ -17,16 +17,20 @@ class ImageProcessThread(QThread):
     show_preprocess_signal = pyqtSignal(QImage)
     show_contours_signal = pyqtSignal(QImage)
 
-    def __init__(self, camera, threshold, min_area, crop_ratio=0.6, parent=None):
+    def __init__(self, camera, threshold, min_area, crop_ratio=0.6, conf=0.15, parent=None):
         super().__init__(parent)
         self.camera = camera
         self.is_running = True
         self.current_threshold = threshold
         self.current_min_area = min_area
         self.current_crop_ratio = crop_ratio
+        self.current_conf = conf
 
     def run(self):
         while self.is_running:
+            # 同步置信度到算法模块（不改变 process_frame 接口）
+            vision_algorithm.set_confidence_threshold(self.current_conf)
+
             success, frame = self.camera.read_frame()
             if not success:
                 continue
@@ -43,24 +47,21 @@ class ImageProcessThread(QThread):
             q_original = self.cvimage_to_qimage(frame_cropped)
             self.show_original_signal.emit(q_original)
 
-            binary_mask = vision_algorithm._preprocess_and_segment(
-                frame_cropped, self.current_threshold
-            )
+            # 阶段图（注意：YOLO版本这些函数只返回占位，但为了 UI 完整性仍保留）
+            binary_mask = vision_algorithm._preprocess_and_segment(frame_cropped, self.current_threshold)
             preprocess_img = cv2.cvtColor(binary_mask, cv2.COLOR_GRAY2BGR)
             q_pre = self.cvimage_to_qimage(preprocess_img)
             self.show_preprocess_signal.emit(q_pre)
 
-            contours, centers = vision_algorithm._analyze_contours(
-                binary_mask, self.current_min_area
-            )
+            contours, centers = vision_algorithm._analyze_contours(binary_mask, self.current_min_area)
             stage2_img = frame_cropped.copy()
             cv2.drawContours(stage2_img, contours, -1, (0, 255, 0), 2)
             for cx, cy in centers:
-                cv2.drawMarker(stage2_img, (cx, cy), (0, 0, 255),
-                               cv2.MARKER_CROSS, 20, 2)
+                cv2.drawMarker(stage2_img, (cx, cy), (0, 0, 255), cv2.MARKER_CROSS, 20, 2)
             q_contours = self.cvimage_to_qimage(stage2_img)
             self.show_contours_signal.emit(q_contours)
 
+            # 主处理（使用 process_frame，内部会调用 YOLO + 跟踪）
             res_img, count, _ = vision_algorithm.process_frame(
                 frame_cropped,
                 self.current_threshold,
@@ -84,7 +85,6 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("工业 AI 视觉质检系统")
         self.camera = camera_module.CameraWorker()
         self.thread = None
-        # 存储四个图像标签，用于更新画面
         self.image_labels = {}
         self.init_ui()
 
@@ -98,7 +98,6 @@ class MainWindow(QMainWindow):
         self.grid_layout = QGridLayout()
         self.grid_layout.setSpacing(8)
 
-        # 依次创建四个图像容器，并记录对应的 QLabel
         positions = [
             ('original', "原始图像（裁剪后）", 0, 0),
             ('preprocess', "预处理二值图", 0, 1),
@@ -110,7 +109,6 @@ class MainWindow(QMainWindow):
             self.grid_layout.addWidget(container, row, col)
             self.image_labels[key] = img_label
 
-        # 行列等比例拉伸
         self.grid_layout.setRowStretch(0, 1)
         self.grid_layout.setRowStretch(1, 1)
         self.grid_layout.setColumnStretch(0, 1)
@@ -126,7 +124,7 @@ class MainWindow(QMainWindow):
 
         row1 = QHBoxLayout()
 
-        # 阈值滑块
+        # 二值化阈值滑块（保留，YOLO模式下不用但保留调节）
         thr_group = QVBoxLayout()
         thr_label = QLabel("二值化阈值")
         thr_label.setAlignment(Qt.AlignCenter)
@@ -138,7 +136,7 @@ class MainWindow(QMainWindow):
         thr_group.addWidget(self.QSlider_Threshold)
         row1.addLayout(thr_group)
 
-        # 裁剪比例滑块
+        # 视野裁剪比例滑块
         crop_group = QVBoxLayout()
         crop_label = QLabel("视野裁剪比例")
         crop_label.setAlignment(Qt.AlignCenter)
@@ -152,7 +150,21 @@ class MainWindow(QMainWindow):
         crop_group.addWidget(self.QSlider_Crop)
         row1.addLayout(crop_group)
 
-        # 计数显示
+        # 置信度阈值滑块（新增）
+        conf_group = QVBoxLayout()
+        conf_label = QLabel("置信度阈值")
+        conf_label.setAlignment(Qt.AlignCenter)
+        self.QSlider_Conf = QSlider(Qt.Horizontal)
+        self.QSlider_Conf.setRange(5, 100)   # 5% 到 100%
+        self.QSlider_Conf.setValue(15)       # 默认 15%
+        self.QSlider_Conf.setTickPosition(QSlider.TicksBelow)
+        self.QSlider_Conf.setTickInterval(5)
+        self.QSlider_Conf.valueChanged.connect(self.on_conf_value_changed)
+        conf_group.addWidget(conf_label)
+        conf_group.addWidget(self.QSlider_Conf)
+        row1.addLayout(conf_group)
+
+        # 检测计数显示
         count_group = QVBoxLayout()
         count_label = QLabel("检测数量")
         count_label.setAlignment(Qt.AlignCenter)
@@ -182,7 +194,6 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(control_panel, 0)
 
     def _create_image_label(self, title):
-        """创建带标题的图像容器，返回 (容器, 图像QLabel)"""
         container = QFrame()
         container.setFrameShape(QFrame.Box)
         container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -202,7 +213,7 @@ class MainWindow(QMainWindow):
         lbl_image.setScaledContents(False)
 
         layout.addWidget(lbl_title)
-        layout.addWidget(lbl_image, 1)  # 图片区域占满剩余空间
+        layout.addWidget(lbl_image, 1)
         return container, lbl_image
 
     # ---------- 槽函数 ----------
@@ -216,8 +227,8 @@ class MainWindow(QMainWindow):
             self.QSlider_Threshold.value(),
             1000,
             self.QSlider_Crop.value() / 100.0,
+            self.QSlider_Conf.value() / 100.0,   # 传入初始置信度
         )
-        # 绑定信号，直接使用 image_labels 字典
         self.thread.show_original_signal.connect(
             lambda img: self._set_pixmap(self.image_labels['original'], img))
         self.thread.show_preprocess_signal.connect(
@@ -247,17 +258,19 @@ class MainWindow(QMainWindow):
         if self.thread is not None:
             self.thread.current_crop_ratio = value / 100.0
 
+    def on_conf_value_changed(self, value):
+        if self.thread is not None:
+            self.thread.current_conf = value / 100.0
+
     def update_display(self, q_img, count, centers):
         self._set_pixmap(self.image_labels['final'], q_img)
         self.QLCDNumber_Count.display(count)
 
     def _set_pixmap(self, label, q_img):
-        """缩放并显示 QImage 在 QLabel 上，保持宽高比"""
         if label is None:
             return
         pixmap = QPixmap.fromImage(q_img)
-        scaled = pixmap.scaled(label.size(), Qt.KeepAspectRatio,
-                               Qt.SmoothTransformation)
+        scaled = pixmap.scaled(label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
         label.setPixmap(scaled)
 
 

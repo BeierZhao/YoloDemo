@@ -1,100 +1,97 @@
+"""
+vision_algorithm.py  ——  核心算法引擎（YOLO + 跟踪 + 动态置信度）
+"""
+
 import cv2
 import numpy as np
+from collections import defaultdict
+from ultralytics import YOLO
 
+# ---------------------------- 全局模型 ----------------------------
+_MODEL = None
+
+def _get_model():
+    global _MODEL
+    if _MODEL is None:
+        _MODEL = YOLO("yolov8n.pt")
+    return _MODEL
+
+# ---------------------------- 全局置信度阈值 ----------------------------
+CONFIDENCE_THRESHOLD = 0.15
+
+def set_confidence_threshold(val: float):
+    """外部调用，动态调整置信度（不影响 process_frame 签名）"""
+    global CONFIDENCE_THRESHOLD
+    CONFIDENCE_THRESHOLD = max(0.05, min(1.0, val))
+
+# ---------------------------- 滑动平均平滑器 ----------------------------
+class CentroidSmoother:
+    def __init__(self, alpha=0.3):
+        self.alpha = alpha
+        self.centers = {}
+
+    def update(self, track_id, new_x, new_y):
+        if track_id not in self.centers:
+            self.centers[track_id] = (new_x, new_y)
+        else:
+            old_x, old_y = self.centers[track_id]
+            smooth_x = int(self.alpha * new_x + (1 - self.alpha) * old_x)
+            smooth_y = int(self.alpha * new_y + (1 - self.alpha) * old_y)
+            self.centers[track_id] = (smooth_x, smooth_y)
+        return self.centers[track_id]
+
+    def remove_stale(self, active_ids):
+        stale = [tid for tid in self.centers if tid not in active_ids]
+        for tid in stale:
+            del self.centers[tid]
+
+_SMOOTHER = CentroidSmoother(alpha=0.3)
+
+# ---------------------------- 内部函数（保持原接口） ----------------------------
 def _preprocess_and_segment(image, threshold_val):
-    """
-    预处理并二值化图像。
-    参数:
-        image: numpy.ndarray，BGR 彩色图像。
-        threshold_val: int，二值化阈值。
-    返回:
-        binary_mask: numpy.ndarray，单通道二值掩膜。
-    """
-    # 1. 转灰度图
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    # 2. 高斯模糊去噪
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-    # 3. 二值化
-    _, binary = cv2.threshold(blurred, threshold_val, 255, cv2.THRESH_BINARY)
-    # 4. 开运算：消除小噪点，分离轻微粘连
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    binary_mask = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
-    return binary_mask
+    gray_image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    return gray_image
 
 def _analyze_contours(binary_mask, min_area):
-    """
-    查找轮廓、面积过滤并计算重心。
-    参数:
-        binary_mask: numpy.ndarray，二值掩膜。
-        min_area: int，最小面积过滤阈值。
-    返回:
-        valid_contours: list，有效轮廓列表。
-        centers: list of tuple，每个有效轮廓的重心坐标 (x, y)。
-    """
-    # 1. 查找轮廓
-    contours, _ = cv2.findContours(binary_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    
-    valid_contours = []
-    centers = []
-    
-    for cnt in contours:
-        # 2. 面积过滤
-        area = cv2.contourArea(cnt)
-        if area < min_area:
-            continue
-        valid_contours.append(cnt)
-        
-        # 3. 计算空间矩
-        M = cv2.moments(cnt)
-        if M["m00"] == 0:
-            continue
-        # 4. 重心坐标
-        cx = M["m10"] / M["m00"]
-        cy = M["m01"] / M["m00"]
-        centers.append((int(cx), int(cy)))
-    
-    return valid_contours, centers
+    return [], []
 
 def _draw_annotations(image, contours, centers):
-    """
-    在图像上绘制轮廓、中心点及编号。
-    参数:
-        image: numpy.ndarray，原始 BGR 图像（直接修改，建议传入副本）。
-        contours: list，有效轮廓列表。
-        centers: list of tuple，中心坐标列表。
-    返回:
-        annotated_image: numpy.ndarray，标注后的图像。
-    """
-    annotated = image.copy()
-    # 1. 绘制轮廓（绿色）
-    cv2.drawContours(annotated, contours, -1, (0, 255, 0), 2)
-    
-    # 2. 绘制中心点（红色十字）和编号
-    for idx, (cx, cy) in enumerate(centers):
-        # 十字标记
-        cv2.drawMarker(annotated, (cx, cy), (0, 0, 255), cv2.MARKER_CROSS, 20, 2)
-        # 编号文字
-        cv2.putText(annotated, str(idx + 1), (cx + 10, cy - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-    return annotated
+    return image.copy()
 
+# ---------------------------- 主处理函数 ----------------------------
 def process_frame(image, threshold_val, min_area):
-    """
-    主处理函数：依次执行预处理、轮廓分析、标注。
-    参数:
-        image: numpy.ndarray，原始 BGR 图像。
-        threshold_val: int，二值化阈值。
-        min_area: int，最小面积过滤阈值。
-    返回:
-        result_image: numpy.ndarray，标注后的图像。
-        pill_count: int，检测到的药片数量。
-        centers: list of tuple，所有药片的中心坐标 [(x1,y1), (x2,y2), ...]。
-    """
-    # 预处理与分割
-    binary_mask = _preprocess_and_segment(image, threshold_val)
-    # 轮廓分析与重心计算
-    contours, centers = _analyze_contours(binary_mask, min_area)
-    # 绘制标注
-    result_image = _draw_annotations(image, contours, centers)
+    model = _get_model()
+    results = model.track(image, conf=CONFIDENCE_THRESHOLD, iou=0.5, persist=True, verbose=False)
+
+    annotated_image = image.copy()
+    centers = []
+    active_ids = set()
+
+    if results[0].boxes is not None:
+        boxes = results[0].boxes
+        for box in boxes:
+            track_id = None
+            if box.id is not None:
+                track_id = int(box.id[0])
+                active_ids.add(track_id)
+
+            x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
+            raw_cx = int((x1 + x2) / 2)
+            raw_cy = int((y1 + y2) / 2)
+
+            if track_id is not None:
+                smooth_cx, smooth_cy = _SMOOTHER.update(track_id, raw_cx, raw_cy)
+            else:
+                smooth_cx, smooth_cy = raw_cx, raw_cy
+
+            centers.append((smooth_cx, smooth_cy))
+            cv2.rectangle(annotated_image, (x1, y1), (x2, y2), (0, 255, 0), 2)
+            cv2.drawMarker(annotated_image, (smooth_cx, smooth_cy), (0, 0, 255),
+                           cv2.MARKER_CROSS, 20, 2)
+            label = f"ID:{track_id}" if track_id else str(len(centers))
+            cv2.putText(annotated_image, label, (smooth_cx + 10, smooth_cy - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+
+    _SMOOTHER.remove_stale(active_ids)
     pill_count = len(centers)
-    return result_image, pill_count, centers
+    return annotated_image, pill_count, centers
